@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>手势控制 3D 粒子交互系统</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { overflow: hidden; background: #000; font-family: 'Segoe UI', Arial, sans-serif; }
+        #canvas-container { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        #video-container {
+            position: fixed; bottom: 20px; right: 20px;
+            width: 280px; height: 210px; border-radius: 12px; overflow: hidden;
+            border: 2px solid rgba(100, 200, 255, 0.5); box-shadow: 0 0 20px rgba(100, 200, 255, 0.3);
+            z-index: 100; background: #111;
+        }
+        #webcam { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        #hand-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+        #status {
+            position: fixed; top: 20px; left: 20px; color: rgba(100, 200, 255, 0.9);
+            font-size: 14px; z-index: 100; background: rgba(0, 0, 0, 0.8);
+            padding: 18px 22px; border-radius: 12px; backdrop-filter: blur(10px);
+            border: 1px solid rgba(100, 200, 255, 0.3); max-width: 350px; line-height: 1.8;
+        }
+        #status .title { font-size: 17px; font-weight: bold; margin-bottom: 10px; color: #fff; }
+        #gesture-indicator {
+            font-size: 26px; margin: 8px 0; padding: 8px 12px;
+            background: rgba(0,0,0,0.4); border-radius: 8px; text-align: center;
+        }
+        #confidence-bar { height: 6px; background: rgba(255,255,255,0.2); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+        #confidence-fill { height: 100%; background: linear-gradient(90deg, #ff6b6b, #ffd93d, #6bcb77); border-radius: 3px; transition: width 0.1s; width: 0%; }
+        #status .info { font-size: 12px; opacity: 0.6; margin-top: 5px; }
+        #loading {
+            position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: rgba(100, 200, 255, 0.9); font-size: 18px; z-index: 1000;
+            text-align: center; background: rgba(0, 0, 0, 0.9); padding: 40px;
+            border-radius: 15px; border: 1px solid rgba(100, 200, 255, 0.3);
+        }
+        #loading .spinner {
+            width: 50px; height: 50px; border: 3px solid rgba(100, 200, 255, 0.2);
+            border-top-color: rgba(100, 200, 255, 0.9); border-radius: 50%;
+            animation: spin 1s linear infinite; margin: 0 auto 20px;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        #debug-log {
+            position: fixed; bottom: 20px; left: 20px; color: rgba(100, 255, 100, 0.8);
+            font-size: 11px; z-index: 100; background: rgba(0, 0, 0, 0.7);
+            padding: 10px 15px; border-radius: 8px; font-family: monospace;
+            max-width: 350px; max-height: 150px; overflow-y: auto; display: none;
+        }
+        .hidden { display: none !important; }
+        #help-card {
+            position: fixed; top: 20px; right: 320px; background: rgba(0, 0, 0, 0.8);
+            padding: 15px 20px; border-radius: 12px; border: 1px solid rgba(100, 200, 255, 0.3);
+            font-size: 12px; color: rgba(255,255,255,0.8); z-index: 100; line-height: 1.8;
+        }
+        #help-card .emoji { font-size: 16px; margin-right: 8px; }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="video-container">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="hand-canvas"></canvas>
+    </div>
+    <div id="status">
+        <div class="title">🎮 手势控制 3D 粒子场</div>
+        <div id="gesture-indicator">⏳ 等待识别...</div>
+        <div id="confidence-bar"><div id="confidence-fill"></div></div>
+        <div id="status-text">正在初始化...</div>
+        <div class="info" id="debug-info"></div>
+    </div>
+    <div id="help-card">
+        <div><span class="emoji">🖐️</span>张开手掌 → 粒子炸开</div>
+        <div><span class="emoji">✊</span>握拳 → 粒子聚拢</div>
+        <div><span class="emoji">↔️</span>移动 → 粒子跟随</div>
+    </div>
+    <div id="loading"><div class="spinner"></div><div id="loading-text">正在加载中...</div></div>
+    <div id="debug-log"></div>
+
+    <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        // ================================================================
+        // 配置参数 - 极致增强版
+        // ================================================================
+        const CONFIG = {
+            PARTICLE_COUNT: 3500,
+            PARTICLE_SIZE: 4.5,
+            PARTICLE_SPREAD: 200,        // 更大的初始分布
+
+            // 手势影响力 - 极致增强
+            HAND_RADIUS: 120,            // 影响半径几乎覆盖全屏
+            REPEL_STRENGTH: 500,         // 散开力度极限
+            ATTRACT_STRENGTH: 400,       // 聚拢力度极限
+            HAND_DAMPING: 0.96,          // 阻尼降低，动量更持久
+
+            MOVE_STRENGTH: 350,          // 移动跟随极限
+            MOVE_DAMPING: 0.95,
+
+            DRIFT_SPEED: 0.5,            // 漂浮更强
+
+            // 连线
+            LINE_THRESHOLD: 45,           // 更远距离就开始连线
+            LINE_OPACITY_MAX: 0.7,       // 连线更亮
+
+            FINGER_EXTEND_RATIO: 1.3,
+            GESTURE_SMOOTHING: 0.9,      // 手势状态更稳定
+            HAND_SMOOTHING: 0.3,         // 位置响应更快
+        };
+
+        // ================================================================
+        // 全局变量
+        // ================================================================
+        let scene, camera, renderer;
+        let particles, particlePositions, particleVelocities;
+        let lineMesh, linePositions, lineColors;
+        let hands;
+        let handPosition = null, smoothedHandPos = null, lastHandPos = null;
+        let handVelocity = { x: 0, y: 0 };
+        let isHandDetected = false;
+        let smoothedOpenAmount = 0, detectionConfidence = 0;
+        let handCanvas, handCtx, videoElement;
+        let frameCount = 0;
+
+        const logDiv = document.getElementById('debug-log');
+        function debugLog(msg) {
+            console.log('[DEBUG]', msg);
+            if (logDiv.style.display !== 'none') {
+                const time = new Date().toLocaleTimeString();
+                logDiv.innerHTML = `<div>${time} - ${msg}</div>` + logDiv.innerHTML;
+                if (logDiv.children.length > 8) logDiv.removeChild(logDiv.lastChild);
+            }
+        }
+
+        function updateStatus(text, subtext = '') {
+            document.getElementById('status-text').textContent = text;
+            document.getElementById('debug-info').textContent = subtext;
+        }
+
+        function updateGestureIndicator() {
+            const indicator = document.getElementById('gesture-indicator');
+            const confBar = document.getElementById('confidence-fill');
+            confBar.style.width = (detectionConfidence * 100) + '%';
+
+            if (!isHandDetected) {
+                indicator.textContent = '⏳ 等待手势...';
+                indicator.style.color = 'rgba(255,255,255,0.5)';
+            } else if (smoothedOpenAmount > 0.55) {
+                indicator.textContent = '🖐️ 张开 - 炸裂全场！';
+                indicator.style.color = 'rgba(100, 255, 150, 1)';
+            } else if (smoothedOpenAmount < 0.35) {
+                indicator.textContent = '✊ 握拳 - 强力聚拢！';
+                indicator.style.color = 'rgba(255, 150, 100, 1)';
+            } else {
+                indicator.textContent = '🤚 跟随移动中...';
+                indicator.style.color = 'rgba(100, 200, 255, 1)';
+            }
+        }
+
+        // ================================================================
+        // 初始化 Three.js
+        // ================================================================
+        function initThreeJS() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x000000);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 100;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            createParticles();
+            createLines();
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        // ================================================================
+        // 创建粒子系统
+        // ================================================================
+        function createParticles() {
+            const geometry = new THREE.BufferGeometry();
+            particlePositions = new Float32Array(CONFIG.PARTICLE_COUNT * 3);
+            particleVelocities = new Float32Array(CONFIG.PARTICLE_COUNT * 3);
+
+            for (let i = 0; i < CONFIG.PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                particlePositions[i3] = (Math.random() - 0.5) * CONFIG.PARTICLE_SPREAD;
+                particlePositions[i3 + 1] = (Math.random() - 0.5) * CONFIG.PARTICLE_SPREAD;
+                particlePositions[i3 + 2] = (Math.random() - 0.5) * CONFIG.PARTICLE_SPREAD * 0.3;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(particlePositions, 3));
+
+            const material = new THREE.PointsMaterial({
+                size: CONFIG.PARTICLE_SIZE,
+                color: 0xffffff,
+                transparent: true,
+                opacity: 1,
+                blending: THREE.AdditiveBlending,
+                sizeAttenuation: true,
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+            debugLog(`粒子数量: ${CONFIG.PARTICLE_COUNT}`);
+        }
+
+        // ================================================================
+        // 创建连线系统
+        // ================================================================
+        function createLines() {
+            const maxLineCount = CONFIG.PARTICLE_COUNT * 3;
+            linePositions = new Float32Array(maxLineCount * 6);
+            lineColors = new Float32Array(maxLineCount * 6);
+
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
+
+            const material = new THREE.LineBasicMaterial({
+                vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, linewidth: 1,
+            });
+
+            lineMesh = new THREE.LineSegments(geometry, material);
+            lineMesh.frustumCulled = false;
+            scene.add(lineMesh);
+        }
+
+        // ================================================================
+        // 更新粒子连线
+        // ================================================================
+        function updateLines() {
+            let lineIndex = 0;
+            const threshold = CONFIG.LINE_THRESHOLD;
+            const thresholdSq = threshold * threshold;
+
+            for (let i = 0; i < CONFIG.PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                const x1 = particlePositions[i3];
+                const y1 = particlePositions[i3 + 1];
+                const z1 = particlePositions[i3 + 2];
+
+                for (let j = i + 1; j < CONFIG.PARTICLE_COUNT; j++) {
+                    const j3 = j * 3;
+                    const dx = particlePositions[j3] - x1;
+                    const dy = particlePositions[j3 + 1] - y1;
+                    const dz = particlePositions[j3 + 2] - z1;
+                    const distSq = dx * dx + dy * dy + dz * dz;
+
+                    if (distSq < thresholdSq && distSq > 0) {
+                        const dist = Math.sqrt(distSq);
+                        const alpha = Math.max(0, (1 - dist / threshold) * CONFIG.LINE_OPACITY_MAX);
+
+                        const li = lineIndex * 6;
+                        linePositions[li] = x1;
+                        linePositions[li + 1] = y1;
+                        linePositions[li + 2] = z1;
+                        linePositions[li + 3] = particlePositions[j3];
+                        linePositions[li + 4] = particlePositions[j3 + 1];
+                        linePositions[li + 5] = particlePositions[j3 + 2];
+
+                        lineColors[li] = alpha;
+                        lineColors[li + 1] = alpha * 0.9;
+                        lineColors[li + 2] = alpha * 1.3;
+                        lineColors[li + 3] = alpha;
+                        lineColors[li + 4] = alpha * 0.9;
+                        lineColors[li + 5] = alpha * 1.3;
+
+                        lineIndex++;
+                    }
+                }
+            }
+
+            lineMesh.geometry.setDrawRange(0, lineIndex * 2);
+            lineMesh.geometry.attributes.position.needsUpdate = true;
+            lineMesh.geometry.attributes.color.needsUpdate = true;
+        }
+
+        // ================================================================
+        // 手指伸展检测
+        // ================================================================
+        function calculateHandOpenAmount(landmarks) {
+            const wrist = landmarks[0];
+            const fingerTips = [4, 8, 12, 16, 20];
+            const fingerBases = [2, 5, 9, 13, 17];
+
+            let extendedCount = 0;
+            fingerTips.forEach((tipIdx, i) => {
+                const tip = landmarks[tipIdx];
+                const base = landmarks[fingerBases[i]];
+
+                const tipToWrist = Math.sqrt(Math.pow(tip.x - wrist.x, 2) + Math.pow(tip.y - wrist.y, 2));
+                const baseToWrist = Math.sqrt(Math.pow(base.x - wrist.x, 2) + Math.pow(base.y - wrist.y, 2));
+
+                if (tipToWrist > baseToWrist * CONFIG.FINGER_EXTEND_RATIO) extendedCount++;
+            });
+
+            return extendedCount / 5;
+        }
+
+        // ================================================================
+        // 更新粒子物理 - 终极版
+        // ================================================================
+        function updateParticles() {
+            const positions = particles.geometry.attributes.position.array;
+
+            if (smoothedHandPos && isHandDetected) {
+                // 手部在3D空间的位置
+                const handX = (smoothedHandPos.x / window.innerWidth - 0.5) * CONFIG.PARTICLE_SPREAD;
+                const handY = -(smoothedHandPos.y / window.innerHeight - 0.5) * CONFIG.PARTICLE_SPREAD * (window.innerHeight / window.innerWidth);
+
+                // 计算手部移动速度并放大
+                if (lastHandPos) {
+                    const vx = (smoothedHandPos.x - lastHandPos.x) * 3;
+                    const vy = (smoothedHandPos.y - lastHandPos.y) * 3;
+                    handVelocity.x = handVelocity.x * 0.2 + vx * 0.8;
+                    handVelocity.y = handVelocity.y * 0.2 + vy * 0.8;
+                }
+                lastHandPos = { x: smoothedHandPos.x, y: smoothedHandPos.y };
+
+                const isOpen = smoothedOpenAmount > 0.55;
+                const isClosed = smoothedOpenAmount < 0.35;
+
+                // 遍历所有粒子
+                for (let i = 0; i < CONFIG.PARTICLE_COUNT; i++) {
+                    const i3 = i * 3;
+
+                    const dx = positions[i3] - handX;
+                    const dy = positions[i3 + 1] - handY;
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+
+                    if (dist < CONFIG.HAND_RADIUS && dist > 0.1) {
+                        const nx = dx / dist;
+                        const ny = dy / dist;
+                        // 使用平方衰减，效果更自然但力度更强
+                        const forceFactor = Math.pow(1 - dist / CONFIG.HAND_RADIUS, 1.5);
+
+                        if (isOpen) {
+                            // 张开手掌 - 强力排斥
+                            const force = forceFactor * CONFIG.REPEL_STRENGTH * 0.02;
+                            particleVelocities[i3] += nx * force;
+                            particleVelocities[i3 + 1] += ny * force;
+                        } else if (isClosed) {
+                            // 握拳 - 强力吸引
+                            const force = forceFactor * CONFIG.ATTRACT_STRENGTH * 0.02;
+                            particleVelocities[i3] -= nx * force;
+                            particleVelocities[i3 + 1] -= ny * force;
+                        }
+
+                        // 移动方向 - 始终生效
+                        const moveForce = forceFactor * CONFIG.MOVE_STRENGTH * 0.02;
+                        particleVelocities[i3] += handVelocity.x * moveForce * 0.3;
+                        particleVelocities[i3 + 1] -= handVelocity.y * moveForce * 0.3;
+                    }
+                }
+            }
+
+            // 更新所有粒子位置 + 边界约束
+            const bound = CONFIG.PARTICLE_SPREAD * 0.55; // 粒子在屏幕范围内
+            const bounceForce = 0.5; // 弹性回弹
+
+            for (let i = 0; i < CONFIG.PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+
+                // 随机漂浮
+                particleVelocities[i3] += (Math.random() - 0.5) * CONFIG.DRIFT_SPEED * 0.02;
+                particleVelocities[i3 + 1] += (Math.random() - 0.5) * CONFIG.DRIFT_SPEED * 0.02;
+                particleVelocities[i3 + 2] += (Math.random() - 0.5) * CONFIG.DRIFT_SPEED * 0.01;
+
+                // 阻尼
+                particleVelocities[i3] *= CONFIG.HAND_DAMPING;
+                particleVelocities[i3 + 1] *= CONFIG.HAND_DAMPING;
+                particleVelocities[i3 + 2] *= CONFIG.HAND_DAMPING;
+
+                // 更新位置
+                positions[i3] += particleVelocities[i3];
+                positions[i3 + 1] += particleVelocities[i3 + 1];
+                positions[i3 + 2] += particleVelocities[i3 + 2];
+
+                // 硬边界约束 - 保持在屏幕范围内
+                if (positions[i3] > bound) {
+                    positions[i3] = bound;
+                    particleVelocities[i3] *= -bounceForce;
+                }
+                if (positions[i3] < -bound) {
+                    positions[i3] = -bound;
+                    particleVelocities[i3] *= -bounceForce;
+                }
+                if (positions[i3 + 1] > bound) {
+                    positions[i3 + 1] = bound;
+                    particleVelocities[i3 + 1] *= -bounceForce;
+                }
+                if (positions[i3 + 1] < -bound) {
+                    positions[i3 + 1] = -bound;
+                    particleVelocities[i3 + 1] *= -bounceForce;
+                }
+                if (positions[i3 + 2] > bound * 0.3) {
+                    positions[i3 + 2] = bound * 0.3;
+                    particleVelocities[i3 + 2] *= -bounceForce;
+                }
+                if (positions[i3 + 2] < -bound * 0.3) {
+                    positions[i3 + 2] = -bound * 0.3;
+                    particleVelocities[i3 + 2] *= -bounceForce;
+                }
+            }
+
+            particles.geometry.attributes.position.needsUpdate = true;
+        }
+
+        // ================================================================
+        // 初始化 MediaPipe
+        // ================================================================
+        async function initMediaPipe() {
+            updateStatus('正在连接摄像头...');
+
+            videoElement = document.getElementById('webcam');
+            handCanvas = document.getElementById('hand-canvas');
+            handCtx = handCanvas.getContext('2d');
+            handCanvas.width = 280;
+            handCanvas.height = 210;
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+                });
+                videoElement.srcObject = stream;
+
+                await new Promise(resolve => {
+                    videoElement.onloadeddata = resolve;
+                    setTimeout(resolve, 2000);
+                });
+
+                updateStatus('正在加载手势识别...');
+
+                hands = new Hands({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+                });
+
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.5,
+                    minTrackingConfidence: 0.5,
+                });
+
+                hands.onResults(onHandResults);
+
+                async function processFrame() {
+                    if (videoElement.readyState >= 2) {
+                        await hands.send({ image: videoElement });
+                    }
+                    requestAnimationFrame(processFrame);
+                }
+
+                processFrame();
+
+                document.getElementById('loading').classList.add('hidden');
+                logDiv.style.display = 'block';
+                updateStatus('✅ 极致模式已启动！', '效果大幅增强');
+
+            } catch (error) {
+                console.error('初始化错误:', error);
+                document.getElementById('loading-text').textContent = '❌ 失败: ' + error.message;
+                updateStatus('❌ 初始化失败', error.message);
+            }
+        }
+
+        // ================================================================
+        // 手势识别回调
+        // ================================================================
+        function onHandResults(results) {
+            handCtx.clearRect(0, 0, handCanvas.width, handCanvas.height);
+            frameCount++;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandDetected = true;
+                const landmarks = results.multiHandLandmarks[0];
+                const palm = landmarks[9];
+
+                if (results.multiHandedness) {
+                    detectionConfidence = results.multiHandedness[0]?.score || 0.5;
+                }
+
+                handPosition = { x: palm.x * window.innerWidth, y: palm.y * window.innerHeight };
+
+                if (!smoothedHandPos) {
+                    smoothedHandPos = { ...handPosition };
+                } else {
+                    smoothedHandPos.x += (handPosition.x - smoothedHandPos.x) * CONFIG.HAND_SMOOTHING;
+                    smoothedHandPos.y += (handPosition.y - smoothedHandPos.y) * CONFIG.HAND_SMOOTHING;
+                }
+
+                const rawOpenAmount = calculateHandOpenAmount(landmarks);
+                smoothedOpenAmount += (rawOpenAmount - smoothedOpenAmount) * CONFIG.GESTURE_SMOOTHING;
+
+                drawHandSkeleton(landmarks);
+
+            } else {
+                isHandDetected = false;
+                detectionConfidence = 0;
+            }
+
+            updateGestureIndicator();
+        }
+
+        // ================================================================
+        // 绘制手部骨架
+        // ================================================================
+        function drawHandSkeleton(landmarks) {
+            const connections = [
+                [0, 1], [1, 2], [2, 3], [3, 4],
+                [0, 5], [5, 6], [6, 7], [7, 8],
+                [0, 9], [9, 10], [10, 11], [11, 12],
+                [0, 13], [13, 14], [14, 15], [15, 16],
+                [0, 17], [17, 18], [18, 19], [19, 20],
+                [5, 9], [9, 13], [13, 17]
+            ];
+
+            let lineColor;
+            if (smoothedOpenAmount > 0.55) lineColor = 'rgba(100, 255, 150, 0.9)';
+            else if (smoothedOpenAmount < 0.35) lineColor = 'rgba(255, 150, 100, 0.9)';
+            else lineColor = 'rgba(100, 200, 255, 0.8)';
+
+            handCtx.strokeStyle = lineColor;
+            handCtx.lineWidth = 3;
+
+            connections.forEach(([i, j]) => {
+                const p1 = landmarks[i], p2 = landmarks[j];
+                handCtx.beginPath();
+                handCtx.moveTo(p1.x * handCanvas.width, p1.y * handCanvas.height);
+                handCtx.lineTo(p2.x * handCanvas.width, p2.y * handCanvas.height);
+                handCtx.stroke();
+            });
+
+            [4, 8, 12, 16, 20].forEach(idx => {
+                const point = landmarks[idx];
+                handCtx.fillStyle = lineColor;
+                handCtx.beginPath();
+                handCtx.arc(point.x * handCanvas.width, point.y * handCanvas.height, 7, 0, Math.PI * 2);
+                handCtx.fill();
+            });
+
+            const palm = landmarks[9];
+            handCtx.fillStyle = 'rgba(255, 100, 100, 1)';
+            handCtx.beginPath();
+            handCtx.arc(palm.x * handCanvas.width, palm.y * handCanvas.height, 12, 0, Math.PI * 2);
+            handCtx.fill();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            updateParticles();
+            updateLines();
+            renderer.render(scene, camera);
+        }
+
+        async function main() {
+            initThreeJS();
+            await initMediaPipe();
+            animate();
+        }
+
+        window.addEventListener('load', main);
+    </script>
+</body>
+</html>
